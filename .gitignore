@@ -1,0 +1,63 @@
+# PDF-to-EPUB Converter - Shell Script Project
+
+# Output directories
+epub/
+*.epub
+
+# Input PDFs (keep them local, don't commit)
+pdfs/
+*.pdf
+
+# Image files
+*.jpg
+*.jpeg
+*.png
+
+# Temporary files
+*.tmp
+*.temp
+*.swp
+*.swo
+*~
+
+# Working directories (EPUB unpacking)
+/tmp/pdf2epub.*
+.pdf2epub-*
+
+# Logs
+*.log
+*.log.*
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# OS-specific
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+# Editor directories
+.vscode/
+.idea/
+*.sublime-*
+.project
+.settings/
+
+# Test artifacts
+test-samples/*.epub
+test-samples/expected/*.epub
+
+# Backup files
+*.bak
+*.backup
+*.orig
+
+# Shell script artifacts
+*.sh.bak
+.*.sh.swp
