@@ -1,0 +1,575 @@
+#!/usr/bin/env bash
+#
+# pdf2epub - Convert PDF files to EPUB format with automatic empty PNG cleanup
+#
+# Usage: pdf2epub <input-pdf> [options]
+#
+# Copyright (c) 2025
+# License: MIT
+
+set -euo pipefail
+
+# Script version
+VERSION="1.1.0"
+
+# Script directory (for sourcing library functions)
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LIB_DIR="$(cd "$SCRIPT_DIR/../lib" && pwd)"
+
+# Default configuration
+OUTPUT_DIR="${PDF2EPUB_OUTPUT_DIR:-./epub}"
+THRESHOLD="${PDF2EPUB_THRESHOLD:-100}"
+KEEP_TEMP=false
+VALIDATE=false
+INPUT_PDFS=()
+
+# Working directories
+WORK_DIR=""
+INTERMEDIATE_EPUB=""
+
+#######################################
+# Cleanup function - called on exit
+# Globals:
+#   WORK_DIR, INTERMEDIATE_EPUB, KEEP_TEMP
+# Arguments:
+#   None
+#######################################
+cleanup() {
+  if [[ "$KEEP_TEMP" != "true" ]]; then
+    [[ -n "$WORK_DIR" && -d "$WORK_DIR" ]] && rm -rf "$WORK_DIR"
+  else
+    [[ -n "$WORK_DIR" ]] && echo "Temporary files kept at: $WORK_DIR"
+  fi
+}
+
+# Set trap for cleanup on exit
+trap cleanup EXIT INT TERM
+
+#######################################
+# Logging function with timestamp
+# Globals:
+#   None
+# Arguments:
+#   $1 - Log level (INFO, ERROR, WARN)
+#   $@ - Log message
+# Outputs:
+#   Writes log message to stdout/stderr
+#######################################
+log() {
+  local level="$1"
+  shift
+  local message="$*"
+  local timestamp
+  timestamp=$(date '+%Y-%m-%d %H:%M:%S')
+
+  case "$level" in
+    ERROR)
+      echo "[$timestamp] ERROR: $message" >&2
+      ;;
+    WARN)
+      echo "[$timestamp] WARN: $message" >&2
+      ;;
+    *)
+      echo "[$timestamp] INFO: $message"
+      ;;
+  esac
+}
+
+#######################################
+# Display usage information
+# Globals:
+#   None
+# Arguments:
+#   None
+# Outputs:
+#   Writes usage information to stdout
+#######################################
+usage() {
+  cat <<EOF
+pdf2epub - Convert PDF files to EPUB format with automatic empty PNG cleanup
+
+Usage: pdf2epub <input-pdf> [<input-pdf>...] [options]
+
+Arguments:
+  input-pdf          Path to PDF file(s) to convert (one or more required)
+
+Options:
+  -o, --output DIR   Output directory (default: ./epub)
+  -t, --threshold N  Empty image threshold in bytes (default: 100)
+  -k, --keep-temp    Keep temporary working directory for debugging
+  -v, --validate     Run epubcheck validation after conversion
+  -h, --help         Show this help message
+  --version          Show version information
+
+Examples:
+  pdf2epub mybook.pdf
+  pdf2epub book1.pdf book2.pdf book3.pdf
+  pdf2epub "Piano Course Level 1.pdf" -o ~/ebooks
+  pdf2epub *.pdf -o ~/ebooks
+  pdf2epub technical-manual.pdf --threshold 1024
+  pdf2epub final-draft.pdf --validate
+  pdf2epub problematic.pdf --keep-temp
+
+Exit Codes:
+  0 - Success (all files converted)
+  1 - Input error (file not found, not readable, or not a valid PDF)
+  2 - Conversion failed (ebook-convert failed or calibre not installed)
+  3 - Cleanup failed (XML malformed, unzip/zip failed, or permission error)
+  4 - Validation failed (epubcheck detected EPUB specification violations)
+
+For more information, see: docs/manual-test-plan.md
+EOF
+}
+
+#######################################
+# Display version information
+# Globals:
+#   VERSION
+# Arguments:
+#   None
+# Outputs:
+#   Writes version information to stdout
+#######################################
+version_info() {
+  echo "pdf2epub version $VERSION"
+  echo ""
+  echo "Dependencies:"
+  command -v ebook-convert >/dev/null 2>&1 && echo "  calibre: $(ebook-convert --version 2>&1 | head -1)" || echo "  calibre: NOT INSTALLED"
+  command -v unzip >/dev/null 2>&1 && echo "  unzip: installed" || echo "  unzip: NOT INSTALLED"
+  command -v zip >/dev/null 2>&1 && echo "  zip: installed" || echo "  zip: NOT INSTALLED"
+  command -v xmllint >/dev/null 2>&1 && echo "  xmllint: installed" || echo "  xmllint: NOT INSTALLED"
+  command -v sed >/dev/null 2>&1 && echo "  sed: installed" || echo "  sed: NOT INSTALLED"
+  command -v epubcheck >/dev/null 2>&1 && echo "  epubcheck: installed (optional)" || echo "  epubcheck: not installed (optional)"
+}
+
+#######################################
+# Check required dependencies
+# Globals:
+#   None
+# Arguments:
+#   None
+# Returns:
+#   0 if all dependencies present, 2 otherwise
+#######################################
+check_dependencies() {
+  local missing=()
+
+  command -v ebook-convert >/dev/null 2>&1 || missing+=("calibre (ebook-convert)")
+  command -v unzip >/dev/null 2>&1 || missing+=("unzip")
+  command -v zip >/dev/null 2>&1 || missing+=("zip")
+  command -v xmllint >/dev/null 2>&1 || missing+=("xmllint")
+  command -v sed >/dev/null 2>&1 || missing+=("sed")
+
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    log ERROR "Missing required dependencies:"
+    for dep in "${missing[@]}"; do
+      echo "  - $dep" >&2
+    done
+    echo "" >&2
+    echo "Install instructions:" >&2
+    echo "  macOS: brew install calibre" >&2
+    echo "  Linux: sudo apt-get install calibre libxml2-utils" >&2
+    return 2
+  fi
+
+  return 0
+}
+
+#######################################
+# Source input validation library
+# Globals:
+#   LIB_DIR
+# Arguments:
+#   None
+#######################################
+# shellcheck source=../lib/input-validation.sh
+source "$LIB_DIR/input-validation.sh"
+
+#######################################
+# Parse command-line arguments
+# Globals:
+#   INPUT_PDFS, OUTPUT_DIR, THRESHOLD, KEEP_TEMP, VALIDATE
+# Arguments:
+#   $@ - Command-line arguments
+# Returns:
+#   0 on success, 1 on error
+#######################################
+parse_arguments() {
+  if [[ $# -eq 0 ]]; then
+    usage
+    exit 1
+  fi
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      --version)
+        version_info
+        exit 0
+        ;;
+      -o|--output)
+        OUTPUT_DIR="$2"
+        shift 2
+        ;;
+      -t|--threshold)
+        THRESHOLD="$2"
+        shift 2
+        ;;
+      -k|--keep-temp)
+        KEEP_TEMP=true
+        shift
+        ;;
+      -v|--validate)
+        VALIDATE=true
+        shift
+        ;;
+      -*)
+        echo "ERROR: Unknown option: $1" >&2
+        usage
+        exit 1
+        ;;
+      *)
+        # Collect all non-option arguments as PDF input files
+        INPUT_PDFS+=("$1")
+        shift
+        ;;
+    esac
+  done
+
+  if [[ ${#INPUT_PDFS[@]} -eq 0 ]]; then
+    echo "ERROR: No input PDF file specified" >&2
+    usage
+    exit 1
+  fi
+}
+
+#######################################
+# Convert a single PDF file to EPUB
+# Globals:
+#   OUTPUT_DIR, THRESHOLD, VALIDATE, WORK_DIR, INTERMEDIATE_EPUB
+# Arguments:
+#   $1 - Path to input PDF file
+# Returns:
+#   0 on success, 1-4 on failure
+#######################################
+convert_single_pdf() {
+  local INPUT_PDF="$1"
+
+  # Validate input PDF
+  log INFO "Validating input PDF..."
+  if ! validate_pdf_input "$INPUT_PDF"; then
+    return 1
+  fi
+
+  # Extract PDF metadata
+  PDF_FILENAME=$(basename "$INPUT_PDF")
+  PDF_BASENAME="${PDF_FILENAME%.pdf}"
+  PDF_BASENAME="${PDF_BASENAME%.PDF}"  # Handle .PDF extension
+
+  log INFO "Converting: $PDF_FILENAME"
+
+  # Check for existing output file and convert to absolute path
+  OUTPUT_EPUB="$(cd "$OUTPUT_DIR" && pwd)/${PDF_BASENAME}.epub"
+  if [[ -f "$OUTPUT_EPUB" ]]; then
+    read -p "File exists: $OUTPUT_EPUB. Overwrite? (y/n) " -n 1 -r
+    echo
+    if [[ ! $REPLY =~ ^[Yy]$ ]]; then
+      log INFO "Conversion cancelled by user"
+      return 0
+    fi
+  fi
+
+  # Create temporary files
+  WORK_DIR=$(mktemp -d -t pdf2epub.XXXXXX)
+  INTERMEDIATE_EPUB="${WORK_DIR}/intermediate.epub"
+
+  # Step 1: Convert PDF to EPUB using calibre
+  log INFO "Converting PDF to EPUB (this may take a few minutes)..."
+  if ! ebook-convert "$INPUT_PDF" "$INTERMEDIATE_EPUB" >/dev/null 2>&1; then
+    log ERROR "Conversion failed. Check if PDF is valid and not encrypted."
+    return 2
+  fi
+
+  # Verify the EPUB was created
+  if [[ ! -f "$INTERMEDIATE_EPUB" ]]; then
+    log ERROR "EPUB file was not created"
+    return 2
+  fi
+
+  log INFO "Conversion complete: $INTERMEDIATE_EPUB"
+
+  # Step 2: Unpack EPUB for cleanup
+  log INFO "Analyzing EPUB structure..."
+  EPUB_CONTENT_DIR="$WORK_DIR/epub_content"
+  if ! unzip -q "$INTERMEDIATE_EPUB" -d "$EPUB_CONTENT_DIR"; then
+    log ERROR "Failed to unpack EPUB"
+    return 3
+  fi
+
+  # Find content directory (usually OEBPS/ or similar, or root)
+  CONTENT_DIR=$(find "$EPUB_CONTENT_DIR" -type d -name "OEBPS" -o -name "OPS" -o -name "content" | head -1)
+  if [[ -z "$CONTENT_DIR" ]]; then
+    CONTENT_DIR="$EPUB_CONTENT_DIR"
+  fi
+
+  # Step 3: Detect empty PNG files
+  log INFO "Detecting empty images (threshold: $THRESHOLD bytes)..."
+  mapfile -t EMPTY_PNGS < <(find "$CONTENT_DIR" -name "*.png" -type f -size -${THRESHOLD}c 2>/dev/null || true)
+
+  if [[ ${#EMPTY_PNGS[@]} -eq 0 ]]; then
+    log INFO "No empty PNG files found"
+  else
+    log INFO "Found ${#EMPTY_PNGS[@]} empty PNG file(s)"
+
+    # Find OPF file and HTML files once (outside loop for efficiency)
+    OPF_FILE=$(find "$CONTENT_DIR" -name "content.opf" -o -name "*.opf" 2>/dev/null | head -1)
+    mapfile -t HTML_FILES < <(find "$CONTENT_DIR" -name "*.html" -o -name "*.xhtml" 2>/dev/null || true)
+
+    # Step 4: Remove empty PNG files
+    log INFO "Removing empty PNG files..."
+    deleted_count=0
+
+    for png_file in "${EMPTY_PNGS[@]}"; do
+      # Skip if file doesn't exist
+      if [[ ! -f "$png_file" ]]; then
+        continue
+      fi
+
+      png_name=$(basename "$png_file")
+
+      # Delete the PNG file
+      if rm -f "$png_file"; then
+        deleted_count=$((deleted_count + 1))
+      else
+        continue
+      fi
+
+      # Show progress for every 50 files
+      if (( deleted_count % 50 == 0 )); then
+        log INFO "  Processed $deleted_count files..."
+      fi
+
+      # Step 5: Update content.opf manifest (if OPF exists)
+      if [[ -n "$OPF_FILE" && -f "$OPF_FILE" ]]; then
+        # Escape special characters in filename for sed
+        escaped_name=$(printf '%s\n' "$png_name" | sed 's/[.[\*^$()+?{|]/\\&/g')
+
+        # Remove manifest entry (use || true to continue on error)
+        sed -i.tmp "/${escaped_name}/d" "$OPF_FILE" 2>/dev/null || true
+        rm -f "${OPF_FILE}.tmp" 2>/dev/null || true
+      fi
+
+      # Step 6: Clean HTML content files
+      for html_file in "${HTML_FILES[@]}"; do
+        if [[ -f "$html_file" ]] && grep -q "$png_name" "$html_file" 2>/dev/null; then
+          # Remove lines containing this PNG reference
+          grep -v "$png_name" "$html_file" > "${html_file}.tmp" 2>/dev/null || continue
+          mv "${html_file}.tmp" "$html_file" 2>/dev/null || rm -f "${html_file}.tmp"
+        fi
+      done
+    done
+
+    log INFO "Deleted $deleted_count empty PNG file(s)"
+
+    # Validate OPF file after all deletions
+    if [[ -n "$OPF_FILE" && -f "$OPF_FILE" ]]; then
+      if xmllint --noout "$OPF_FILE" 2>/dev/null; then
+        log INFO "Manifest validation: OK"
+      else
+        log WARN "Manifest validation: Failed (EPUB may have issues)"
+      fi
+    fi
+  fi
+
+  # Step 6.5: Replace cover_image.jpg with index-1_1.jpg
+  log INFO "Setting cover page..."
+  INDEX_IMAGE=$(find "$CONTENT_DIR" -name "index-1_1.jpg" 2>/dev/null | head -1)
+  COVER_IMAGE=$(find "$CONTENT_DIR" -name "cover_image.jpg" 2>/dev/null | head -1)
+
+  if [[ -n "$INDEX_IMAGE" && -f "$INDEX_IMAGE" ]]; then
+    if [[ -n "$OPF_FILE" && -f "$OPF_FILE" ]]; then
+      # Replace cover_image.jpg with index-1_1.jpg
+      if [[ -n "$COVER_IMAGE" && -f "$COVER_IMAGE" ]]; then
+        log INFO "  Replacing cover_image.jpg with index-1_1.jpg"
+        cp "$INDEX_IMAGE" "$COVER_IMAGE"
+      else
+        # If cover_image.jpg doesn't exist, create it from index-1_1.jpg
+        COVER_DIR=$(dirname "$INDEX_IMAGE")
+        COVER_IMAGE="$COVER_DIR/cover_image.jpg"
+        log INFO "  Creating cover_image.jpg from index-1_1.jpg"
+        cp "$INDEX_IMAGE" "$COVER_IMAGE"
+
+        # Add cover_image.jpg to manifest if it doesn't exist
+        if ! grep -q 'href="[^"]*cover_image\.jpg"' "$OPF_FILE"; then
+          # Find the manifest section and add the cover item
+          sed -i.tmp '/<\/manifest>/i\    <item id="cover" href="cover_image.jpg" media-type="image/jpeg"/>' "$OPF_FILE"
+          rm -f "${OPF_FILE}.tmp"
+        fi
+      fi
+
+      # Find the cover item id in manifest
+      COVER_ID=$(grep -o 'id="[^"]*"[^>]*href="[^"]*cover_image\.jpg"' "$OPF_FILE" | sed 's/id="\([^"]*\)".*/\1/' | head -1)
+
+      if [[ -z "$COVER_ID" ]]; then
+        # Try the other way around (href before id)
+        COVER_ID=$(grep -o 'href="[^"]*cover_image\.jpg"[^>]*id="[^"]*"' "$OPF_FILE" | sed 's/.*id="\([^"]*\)".*/\1/' | head -1)
+      fi
+
+      if [[ -n "$COVER_ID" ]]; then
+        # Update cover metadata to point to cover_image.jpg
+        if ! grep -q '<meta name="cover"' "$OPF_FILE"; then
+          # Add cover meta tag in the metadata section
+          sed -i.tmp "s|</metadata>|  <meta name=\"cover\" content=\"$COVER_ID\"/>\n  </metadata>|" "$OPF_FILE"
+          rm -f "${OPF_FILE}.tmp"
+          log INFO "  Set cover_image.jpg as cover (using index-1_1.jpg content)"
+        else
+          # Update existing cover meta tag
+          sed -i.tmp "s|<meta name=\"cover\" content=\"[^\"]*\"|<meta name=\"cover\" content=\"$COVER_ID\"|" "$OPF_FILE"
+          rm -f "${OPF_FILE}.tmp"
+          log INFO "  Updated cover to cover_image.jpg (using index-1_1.jpg content)"
+        fi
+
+        # Validate XML after modification
+        if ! xmllint --noout "$OPF_FILE" 2>/dev/null; then
+          log WARN "Cover update caused XML validation issues"
+        fi
+      else
+        log WARN "Could not find cover_image.jpg in manifest"
+      fi
+    fi
+  else
+    log WARN "index-1_1.jpg not found, skipping cover update"
+  fi
+
+  # Step 7: Repackage EPUB
+  log INFO "Repackaging EPUB..."
+  cd "$EPUB_CONTENT_DIR"
+
+  # Create EPUB with proper structure (mimetype must be first, uncompressed)
+  if [[ -f "mimetype" ]]; then
+    zip -0 -X "$OUTPUT_EPUB" mimetype >/dev/null 2>&1
+    zip -r "$OUTPUT_EPUB" . -x mimetype >/dev/null 2>&1
+  else
+    zip -r "$OUTPUT_EPUB" . >/dev/null 2>&1
+  fi
+
+  cd - >/dev/null
+
+  # Step 8: Validate EPUB structure
+  log INFO "Validating EPUB structure..."
+  if ! unzip -t "$OUTPUT_EPUB" >/dev/null 2>&1; then
+    log ERROR "EPUB package is corrupted"
+    return 3
+  fi
+
+  # Step 9: Optional epubcheck validation
+  if [[ "$VALIDATE" == "true" ]]; then
+    if command -v epubcheck >/dev/null 2>&1; then
+      log INFO "Running epubcheck validation..."
+      if ! epubcheck "$OUTPUT_EPUB" 2>&1 | tee validation.log; then
+        log ERROR "EPUB validation failed. See validation.log"
+        return 4
+      fi
+      log INFO "Validation passed"
+      rm -f validation.log
+    else
+      log WARN "epubcheck not installed, skipping validation"
+    fi
+  fi
+
+  # Step 10: Report success
+  FINAL_SIZE=$(stat -f%z "$OUTPUT_EPUB" 2>/dev/null || stat -c%s "$OUTPUT_EPUB")
+  FINAL_SIZE_MB=$(echo "scale=1; $FINAL_SIZE / 1048576" | bc)
+
+  echo ""
+  log INFO "Conversion complete!"
+  echo "Output: $OUTPUT_EPUB"
+  echo "Size: ${FINAL_SIZE_MB} MB"
+
+  if [[ ${#EMPTY_PNGS[@]} -gt 0 ]]; then
+    echo "Cleanup: Removed ${#EMPTY_PNGS[@]} empty PNG file(s)"
+  fi
+
+  return 0
+}
+
+#######################################
+# Main entry point - processes multiple PDFs
+# Globals:
+#   INPUT_PDFS, OUTPUT_DIR, THRESHOLD, VALIDATE
+# Arguments:
+#   $@ - Command-line arguments
+# Returns:
+#   0 on success, exit codes 1-4 on failure
+#######################################
+main() {
+  # Parse arguments
+  parse_arguments "$@"
+
+  # Check dependencies once
+  log INFO "Checking dependencies..."
+  if ! check_dependencies; then
+    exit 2
+  fi
+
+  # Create output directory once
+  log INFO "Creating output directory..."
+  if ! mkdir -p "$OUTPUT_DIR"; then
+    log ERROR "Failed to create output directory: $OUTPUT_DIR"
+    exit 3
+  fi
+
+  # Track statistics
+  local total_files=${#INPUT_PDFS[@]}
+  local success_count=0
+  local failed_count=0
+  local failed_files=()
+
+  # Process each PDF file
+  for INPUT_PDF in "${INPUT_PDFS[@]}"; do
+    echo ""
+    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    log INFO "Processing file $((success_count + failed_count + 1)) of $total_files: $(basename "$INPUT_PDF")"
+    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+
+    if convert_single_pdf "$INPUT_PDF"; then
+      success_count=$((success_count + 1))
+    else
+      failed_count=$((failed_count + 1))
+      failed_files+=("$(basename "$INPUT_PDF")")
+    fi
+  done
+
+  # Print summary for multiple files
+  if [[ $total_files -gt 1 ]]; then
+    echo ""
+    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    log INFO "CONVERSION SUMMARY"
+    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    echo "Total files: $total_files"
+    echo "Successful: $success_count"
+    echo "Failed: $failed_count"
+
+    if [[ $failed_count -gt 0 ]]; then
+      echo ""
+      echo "Failed files:"
+      for failed_file in "${failed_files[@]}"; do
+        echo "  - $failed_file"
+      done
+    fi
+    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  fi
+
+  # Exit with appropriate code
+  if [[ $failed_count -gt 0 ]]; then
+    exit 1
+  else
+    exit 0
+  fi
+}
+
+# Execute main function
+main "$@"
